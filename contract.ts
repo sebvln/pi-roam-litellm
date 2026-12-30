@@ -19,12 +19,13 @@ import {
   type ProviderTypeId,
 } from "@earendil-works/pi-roam/v1/providers";
 import { litellm } from "./plugin.ts";
+import { messages } from "./src/i18n/messages.ts";
+import { priceOverrideLimits, tokenOverrideLimits } from "./src/override-number.ts";
+export { messages };
 export const typeId = "litellm" as ProviderTypeId;
-export const messages = litellm.messages({
-  en: { title: "LiteLLM", connect: "Connect to LiteLLM" },
-});
 export const IntervalSchema = oneOf("manual", "15m", "1h", "6h", "24h");
-const limit = int({ min: 1, max: 1000000000 });
+const limit = int(tokenOverrideLimits);
+const price = num(priceOverrideLimits);
 export const Preference = obj({
   id: str(),
   hidden: opt(bool()),
@@ -33,8 +34,8 @@ export const Preference = obj({
   maxTokens: opt(limit),
   reasoning: opt(bool()),
   vision: opt(bool()),
-  input: opt(num({ min: 0, max: 1000000 })),
-  output: opt(num({ min: 0, max: 1000000 })),
+  input: opt(price),
+  output: opt(price),
 });
 export type Preference = Static<typeof Preference>;
 export const Entry = obj({

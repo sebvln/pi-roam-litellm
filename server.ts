@@ -2,9 +2,13 @@ import { fetchUserBudget } from "./src/budget.ts";
 import { toModel } from "./src/mapping.ts";
 import {
   arr,
+  bool,
   defineFacet,
   EpochMs,
+  type Ctx,
   type IdOf,
+  type PiRoamPrincipal,
+  type Reference,
   invalid,
   method,
   num,
@@ -27,10 +31,12 @@ import {
   ModelDefinitions,
   CheckSchedule,
   ModelRows,
+  modelDefinition,
+  modelInfo,
   modelRows,
   setPromptCache,
 } from "@earendil-works/pi-roam/v1/server/providers";
-import { Secrets } from "@earendil-works/pi-roam/v1/server/secrets";
+import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import { dueAt, catalogChanges } from "./src/schedule.ts";
 import { catalog } from "./src/preferences.ts";
 import {
@@ -38,8 +44,11 @@ import {
   typeId,
   IntervalSchema,
   Entry,
+  messages,
   Preference,
 } from "./contract.ts";
+import { en } from "./src/i18n/en.ts";
+import { isHttpStatus } from "./src/i18n/messages.ts";
 import { litellm } from "./plugin.ts";
 import { discoverModels, normalizeBaseUrl } from "./src/discover.ts";
 
@@ -78,38 +87,151 @@ const cache = litellm.thingValue(Gateway, "prompt-cache", {
   empty: DEFAULT_PROMPT_CACHE,
 });
 const Catalog = litellm.local("listing", {
-  version: 1,
+  version: 2,
   params: { thing: ThingId },
   members: {
     rows: ModelRows,
+    syncFailed: bool(),
+    refresh: method(obj({ key: opt(str()) })),
     definition: method(obj({ model: ModelId }), unknown()),
   },
 });
 
+type Context = Ctx<PiRoamPrincipal>;
+type ErrorKey = Exclude<Extract<keyof typeof en, `error${string}`>, "errorDiscoveryHttp">;
+function providerInvalid(key: ErrorKey) {
+  return invalid("args", en[key], { message: messages.message(key) });
+}
+
+async function readKey(
+  secrets: Reference<typeof Secrets>,
+  thing: ThingId,
+  token: string,
+  ctx: Context,
+) {
+  if (!token) throw providerInvalid("errorConnect");
+  return withSecret(
+    secrets,
+    { thing, token },
+    (bytes) => new TextDecoder().decode(bytes),
+    ctx,
+  );
+}
+
 export default defineFacet((host, part) => {
-  host.serve(Catalog, ({ thing }, self) => {
-    const state = saved.at(self, thing as IdOf<typeof Gateway>).value;
-    const prefs = preferences.at(self, thing as IdOf<typeof Gateway>).value;
+  // One scheduler and one in-flight refresh per thing, shared across every holder.
+  host.serve(Catalog, ({ thing: id }, self) => {
+    const thing = id as IdOf<typeof Gateway>;
+    const store = saved.at(self, thing);
+    const state = store.value;
+    const prefs = preferences.at(self, thing).value;
+    const interval = frequency.at(self, thing);
+    const secrets = self.get(Secrets, {});
+    const syncFailed = self.writable(false);
+    let busy = false;
+    const schedule = new CheckSchedule();
+    let failures = 0,
+      retry = 0;
+    const plan = () =>
+      schedule.dueAt(dueAt(interval.value.value, state.value.at, retry));
+    self.on(interval.value, async () => {
+      retry = 0;
+      plan();
+    });
+    self.on(state, async () => plan());
+    self.onLive(async (ctx) => {
+      plan();
+      await schedule.run(async () => {
+        if (busy) {
+          schedule.dueIn(30000);
+          return;
+        }
+        try {
+          await sync(ctx);
+        } catch {
+          if (ctx.abortSignal?.aborted) return;
+          syncFailed.set(true);
+          retry =
+            Date.now() +
+            Math.min(3600000, 60000 * 2 ** Math.min(6, failures++));
+        }
+        plan();
+      }, ctx);
+    });
+    async function saveKey(key: string, ctx: Context) {
+      const value = new TextEncoder().encode(key);
+      try {
+        return await secrets.put({ thing, value }, ctx);
+      } finally {
+        value.fill(0);
+      }
+    }
+    async function sync(ctx: Context, newKey?: string) {
+      if (busy) throw providerInvalid("errorBusy");
+      busy = true;
+      try {
+        const { url, token, models: previous } = state.value;
+        const key = newKey === undefined
+          ? await readKey(secrets, thing, token, ctx)
+          : newKey.trim();
+        if (!key) throw providerInvalid("errorEmptyKey");
+        if (!/^[\x21-\x7e]+$/.test(key))
+          throw providerInvalid("errorKeyCharacters");
+        const { models } = await discoverModels(url, key, {
+          signal: ctx.abortSignal,
+        }).catch((error) => {
+          const status =
+            error instanceof Error
+              ? /HTTP (\d{3})$/.exec(error.message)?.[1]
+              : undefined;
+          if (status === "401" || status === "403")
+            throw providerInvalid("errorAccessDenied");
+          if (isHttpStatus(status))
+            throw invalid("args", en.errorDiscoveryHttp(status), {
+              message: messages.message("errorDiscoveryHttp", status),
+            });
+          throw providerInvalid("errorDiscovery");
+        });
+        if (!models.length) throw providerInvalid("errorNoChatModels");
+        const next = newKey === undefined ? token : await saveKey(key, ctx);
+        await store.update((current) => {
+          if (current.token !== token)
+            throw providerInvalid("errorCredentialChanged");
+          return {
+            url,
+            token: next,
+            models,
+            at: Date.now(),
+            changes:
+              newKey === undefined
+                ? catalogChanges(previous, models)
+                : { added: [], removed: [] },
+          };
+        }, ctx);
+        failures = retry = 0;
+        syncFailed.set(false);
+        plan();
+        if (token && token !== next)
+          await secrets.remove({ thing, token }, ctx).catch(() => {});
+        return null;
+      } finally {
+        busy = false;
+      }
+    }
     return {
+      syncFailed: self.derive([syncFailed], ([failed]) => failed),
+      refresh: ({ key }, ctx) => sync(ctx, key),
       rows: modelRows(
         self,
         self.derive([state, prefs], ([s, p]) =>
-          catalog(s.models, p).map(
-            ({ id, name, reasoning, contextWindow, cost }) => ({
-              model: id as ModelId,
-              name,
-              reasoning,
-              contextWindow,
-              cost,
-            }),
-          ),
+          catalog(s.models, p).map((entry) => modelInfo(toModel(s.url, entry))),
         ),
       ),
       definition: async ({ model }) => {
         const { url, models } = state.value;
         const entry = catalog(models, prefs.value).find((m) => m.id === model);
         if (!entry) return null;
-        return toModel(url, entry);
+        return modelDefinition(toModel(url, entry));
       },
     };
   });
@@ -130,123 +252,20 @@ export default defineFacet((host, part) => {
       try {
         url = normalizeBaseUrl(input.url);
       } catch {
-        throw invalid("args", "Use an HTTPS LiteLLM URL or http://localhost");
+        throw providerInvalid("errorInvalidUrl");
       }
       await saved.start(thing, { ...empty, url }, ctx);
     },
     implement: ({ thing, self }) => {
-      const store = saved.at(self, thing),
-        state = store.value,
-        settings = cache.at(self, thing);
+      const state = saved.at(self, thing).value;
+      const settings = cache.at(self, thing);
       const secrets = self.get(Secrets, {});
       const listing = self.get(Catalog, { thing });
       const prefs = preferences.at(self, thing);
       const interval = frequency.at(self, thing);
-      const syncFailed = self.writable(false);
-      const schedule = new CheckSchedule();
-      let failures = 0,
-        retry = 0;
-      const plan = () =>
-        schedule.dueAt(dueAt(interval.value.value, state.value.at, retry));
-      self.on(interval.value, async () => {
-        retry = 0;
-        plan();
-      });
-      self.on(state, async () => plan());
-      self.onLive(async (ctx) => {
-        plan();
-        await schedule.run(async () => {
-          if (busy) {
-            schedule.dueIn(30000);
-            return;
-          }
-          try {
-            await sync(ctx);
-          } catch {
-            if (ctx.abortSignal?.aborted) return;
-            syncFailed.set(true);
-            retry =
-              Date.now() +
-              Math.min(3600000, 60000 * 2 ** Math.min(6, failures++));
-          }
-          plan();
-        }, ctx);
-      });
-      let busy = false;
-      type Context = import("@earendil-works/pi-roam/v1").Ctx<
-        import("@earendil-works/pi-roam/v1").PiRoamPrincipal
-      >;
-      async function readKey(token: string, ctx: Context) {
-        if (!token) throw invalid("args", "Connect LiteLLM in Settings");
-        const bytes = await secrets.get({ thing, token }, ctx);
-        try {
-          return new TextDecoder().decode(bytes);
-        } finally {
-          bytes.fill(0);
-        }
-      }
-      async function sync(ctx: Context, newKey?: string) {
-        if (busy) throw invalid("args", "Refresh already in progress");
-        busy = true;
-        try {
-          const { url, token, models: previous } = state.value;
-          const key =
-            newKey === undefined ? await readKey(token, ctx) : newKey.trim();
-          if (!key) throw invalid("args", "Empty key");
-          const { models } = await discoverModels(url, key, {
-            signal: ctx.abortSignal,
-          }).catch((error) => {
-            const status =
-              error instanceof Error
-                ? /HTTP (\d{3})$/.exec(error.message)?.[1]
-                : undefined;
-            if (status === "401" || status === "403")
-              throw invalid(
-                "args",
-                "LiteLLM: access denied. Check the key and its permissions.",
-              );
-            if (status)
-              throw invalid("args", "LiteLLM discovery: HTTP " + status);
-            throw invalid(
-              "args",
-              "LiteLLM discovery failed. Check URL, permissions and key.",
-            );
-          });
-          if (!models.length) throw invalid("args", "No chat models returned");
-          const next =
-            newKey === undefined
-              ? token
-              : await secrets.put(
-                  { thing, value: new TextEncoder().encode(key) },
-                  ctx,
-                );
-          await store.update((current) => {
-            if (current.token !== token)
-              throw invalid("args", "Credential changed");
-            return {
-              url,
-              token: next,
-              models,
-              at: Date.now(),
-              changes:
-                newKey === undefined
-                  ? catalogChanges(previous, models)
-                  : { added: [], removed: [] },
-            };
-          }, ctx);
-          failures = retry = 0;
-          syncFailed.set(false);
-          plan();
-          if (token && token !== next)
-            await secrets.remove({ thing, token }, ctx).catch(() => {});
-          return null;
-        } finally {
-          busy = false;
-        }
-      }
       return {
         interval: interval.value,
-        syncFailed: self.derive([syncFailed], ([v]) => v),
+        syncFailed: listing.syncFailed,
         changes: self.derive(
           [state],
           ([s]) => s.changes ?? { added: [], removed: [] },
@@ -262,12 +281,12 @@ export default defineFacet((host, part) => {
         }),
         customize: async (input, ctx) => {
           const raw = state.value.models.find((m) => m.id === input.id);
-          if (!raw) throw invalid("args", "Unknown model");
+          if (!raw) throw providerInvalid("errorUnknownModel");
           if (
             input.maxTokens !== undefined &&
             input.maxTokens > (input.contextWindow ?? raw.contextWindow)
           )
-            throw invalid("args", "Output exceeds context");
+            throw providerInvalid("errorOutputContext");
           return prefs.update((list) => {
             const next = list.filter((p) => p.id !== input.id);
             if (Object.keys(input).length > 1) next.push(input);
@@ -277,7 +296,7 @@ export default defineFacet((host, part) => {
         visibility: async ({ ids, hidden }, ctx) => {
           const available = new Set(state.value.models.map((m) => m.id));
           if (ids.some((id) => !available.has(id)))
-            throw invalid("args", "Unknown model");
+            throw providerInvalid("errorUnknownModel");
           return prefs.update((list) => {
             const map = new Map(list.map((p) => [p.id, p]));
             for (const id of ids) {
@@ -291,7 +310,7 @@ export default defineFacet((host, part) => {
         },
         budget: async (_args, ctx) => {
           const { url, token } = state.value;
-          const result = await fetchUserBudget(url, await readKey(token, ctx), {
+          const result = await fetchUserBudget(url, await readKey(secrets, thing, token, ctx), {
             signal: ctx.abortSignal,
           });
           if (state.value.token !== token || result === undefined)
@@ -302,7 +321,7 @@ export default defineFacet((host, part) => {
         endpoint: self.derive([state], ([s]) => s.url),
         info: self.derive([state], ([s]): ModelProviderInfo => ({
           providerType: typeId,
-          providerName: "LiteLLM",
+          providerName: en.title,
           method: "api_key",
           status: s.token ? "signedIn" : "signInAgain",
           catalog: { kind: "listed" },
@@ -311,13 +330,13 @@ export default defineFacet((host, part) => {
         modelsRefreshedAt: self.derive([state], ([s]): ModelsRefreshedAt =>
           s.at ? { kind: "refreshed", at: s.at as EpochMs } : { kind: "none" },
         ),
-        connect: ({ key }, ctx) => sync(ctx, key),
-        refreshModels: (_args, ctx) => sync(ctx),
+        connect: (args, ctx) => listing.refresh(args, ctx),
+        refreshModels: (_args, ctx) => listing.refresh({}, ctx),
         signInAgain: async () => {
-          throw invalid("args", "Replace the key in LiteLLM settings");
+          throw providerInvalid("errorReplaceKey");
         },
         authorize: async (_args, ctx) => ({
-          auth: { apiKey: await readKey(state.value.token, ctx) },
+          auth: { apiKey: await readKey(secrets, thing, state.value.token, ctx) },
         }),
         promptCache: settings.value,
         setPromptCache: (change, ctx) => setPromptCache(settings, change, ctx),

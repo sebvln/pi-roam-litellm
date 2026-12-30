@@ -137,11 +137,13 @@ describe("thinkingLevelMap / withEfforts", () => {
         "max",
       ]),
       {
+        off: "none",
         xhigh: "xhigh",
         max: "max",
       },
     );
     assert.deepEqual(thinkingLevelMap(["none", "low", "medium", "high"]), {
+      off: "none",
       minimal: null,
       xhigh: null,
       max: null,
@@ -260,6 +262,17 @@ describe("fromModelInfo", () => {
     assert.equal(a!.contextWindow, DEFAULT_CONTEXT_WINDOW);
     assert.equal(a!.maxTokens, DEFAULT_MAX_TOKENS);
     assert.equal(b!.maxTokens, 4_000);
+  });
+
+  it("keeps input context separate from output, with max_tokens as legacy output metadata", () => {
+    const [a, b, c] = fromModelInfo([
+      { model_name: "a", model_info: { max_input_tokens: 32_000, max_output_tokens: 800, max_tokens: 256 } },
+      { model_name: "b", model_info: { max_input_tokens: 32_000, max_output_tokens: 0, max_tokens: 256 } },
+      { model_name: "c", model_info: { max_input_tokens: 0.5, max_tokens: 500 } },
+    ]);
+    assert.deepEqual([a.contextWindow, a.maxTokens], [32_000, 800]);
+    assert.deepEqual([b.contextWindow, b.maxTokens], [32_000, 256]);
+    assert.deepEqual([c.contextWindow, c.maxTokens], [DEFAULT_CONTEXT_WINDOW, 500]);
   });
 });
 

@@ -140,3 +140,74 @@ test("Chat Completions delivers a streamed tool call", async (t) => {
   assert.equal(call?.name, "lookup");
   assert.deepEqual(call?.arguments, { city: "Paris" });
 });
+
+test("Chat Completions sends advertised efforts and redacts echoed key errors", async (t) => {
+  const key = "fixture-worker-key-DO-NOT-USE";
+  const efforts: unknown[] = [];
+  const proxy = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    efforts.push(JSON.parse(body).reasoning_effort);
+    res.writeHead(400, { "Content-Type": "application/json" }).end(
+      JSON.stringify({ error: { message: `fixture rejection: ${req.headers.authorization}` } }),
+    );
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  t.after(() => proxy.close());
+  const addr = proxy.address();
+  assert(addr && typeof addr !== "string");
+  const model = toModel(`http://127.0.0.1:${addr.port}`, {
+    ...fromV1Models(["demo"])[0],
+    reasoning: true,
+    efforts: ["none", "low", "xhigh", "max"],
+  });
+  const p = provider();
+  const context = normalizeContext({
+    messages: [{ role: "user", timestamp: 1, content: "test" }],
+  });
+  for (const reasoning of [undefined, "medium", "max"] as const) {
+    const stream = p.streamSimple(model, context, {
+      reasoning,
+      apiKey: key,
+      signal: AbortSignal.timeout(6000),
+    });
+    for await (const event of stream) {
+      if (event.type !== "error") continue;
+      assert(!JSON.stringify(event).includes(key));
+    }
+    const result = await stream.result();
+    assert.equal(result.stopReason, "error");
+    assert.match(result.errorMessage ?? "", /fixture rejection: Bearer \[redacted\]/);
+    assert(!JSON.stringify(result).includes(key));
+  }
+  assert.deepEqual(efforts, ["none", "xhigh", "max"]);
+});
+
+test("Anthropic Messages never follows a redirect with the gateway key", async (t) => {
+  const paths: (string | undefined)[] = [];
+  const proxy = createServer((req, res) => {
+    paths.push(req.url?.split("?")[0]);
+    res.writeHead(req.url?.startsWith("/v1/messages") ? 307 : 400, {
+      Location: "/must-not-follow",
+    }).end();
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  t.after(() => proxy.close());
+  const addr = proxy.address();
+  assert(addr && typeof addr !== "string");
+  const model = toModel(`http://127.0.0.1:${addr.port}`, {
+    ...fromV1Models(["demo"])[0],
+    api: "anthropic-messages",
+  });
+  const result = await provider().streamSimple(model, normalizeContext({
+    messages: [{ role: "user", timestamp: 1, content: "test" }],
+  }), {
+    apiKey: "fixture-redirect-key-DO-NOT-USE",
+    maxRetries: 0,
+    signal: AbortSignal.timeout(6000),
+  }).result();
+  assert.equal(result.stopReason, "error");
+  assert.deepEqual(paths, ["/v1/messages"]);
+});
