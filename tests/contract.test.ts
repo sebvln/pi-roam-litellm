@@ -7,10 +7,10 @@ import {
   person,
   ids,
   owner,
-  testServer,
   thingsStore,
 } from "@earendil-works/pi-roam/v1/testing";
 import { Gateway } from "../contract.ts";
+import { startLiteLLMServer } from "./test-server.ts";
 import type { ProviderId } from "@earendil-works/pi-roam/v1/providers";
 
 modelProviderCases("LiteLLM", async (t) => {
@@ -25,7 +25,7 @@ modelProviderCases("LiteLLM", async (t) => {
   const addr = proxy.address();
   if (!addr || typeof addr === "string") throw new Error("Missing address");
   const url = "http://127.0.0.1:" + addr.port;
-  const server = await testServer({ plugins: ["."] }, c);
+  const server = await startLiteLLMServer(t);
   t.after(() => server.close(c));
   const store = await thingsStore(server.host, c);
   const maker = await owner(server, c);

@@ -2,25 +2,46 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { BACKGROUND_CONTEXT as c, until } from "@earendil-works/pi-roam/v1";
+import { readFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
+import { ModelProvider, SessionModels, type ModelId, type ProviderId } from "@earendil-works/pi-roam/v1/providers";
+import { ThingRecords } from "@earendil-works/pi-roam/v1/server";
+import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import {
-  testServer,
-  thingsStore,
-  owner,
-} from "@earendil-works/pi-roam/v1/testing";
+  BACKGROUND_CONTEXT as c,
+  ThingKindsView,
+  Workspace,
+  until,
+  withAbortSignal,
+} from "@earendil-works/pi-roam/v1";
+import { ids, owner, thingsStore } from "@earendil-works/pi-roam/v1/testing";
 import { Gateway } from "../contract.ts";
+import { startLiteLLMServer } from "./test-server.ts";
 test("LiteLLM provider on a real isolated Pi Roam server", async (t) => {
+  const firstKey = "fixture-server-key-one-DO-NOT-USE";
+  const rotatedKey = "fixture-server-key-two-DO-NOT-USE";
+  const rejectedKey = "fixture-denied-key-DO-NOT-USE";
+  let key = firstKey;
   let id = "demo";
+  let failed: "outage" | "empty" | undefined;
   const proxy = createServer((req, res) => {
-    if (req.headers.authorization !== "Bearer example" || !id) {
-      res.writeHead(503).end();
+    if (req.headers.authorization !== `Bearer ${key}`) {
+      res.writeHead(403).end(JSON.stringify({ diagnostic: req.headers.authorization }));
+      return;
+    }
+    if (failed === "outage") {
+      res.writeHead(503).end(JSON.stringify({ diagnostic: req.headers.authorization }));
+      return;
+    }
+    if (failed === "empty") {
+      res.end(JSON.stringify({ data: [] }));
       return;
     }
     if (req.url === "/model_group/info") {
       res.end(
         JSON.stringify({
           data: [
-            { model_group: id, supported_reasoning_efforts: ["low", "medium"] },
+            { model_group: id, supported_reasoning_efforts: ["max", "none", "low", "medium"] },
           ],
         }),
       );
@@ -48,6 +69,8 @@ test("LiteLLM provider on a real isolated Pi Roam server", async (t) => {
               supports_vision: true,
               supports_reasoning: true,
               max_input_tokens: 42424,
+              max_output_tokens: 38000,
+              max_tokens: 1000,
             },
           },
         ],
@@ -62,21 +85,41 @@ test("LiteLLM provider on a real isolated Pi Roam server", async (t) => {
   const addr = proxy.address();
   assert(addr && typeof addr !== "string");
   const url = "http://127.0.0.1:" + addr.port;
-  let server = await testServer({ plugins: ["."] }, c);
+  let server = await startLiteLLMServer(t);
   t.after(() => server.close(c));
   const store = await thingsStore(server.host, c);
   const principal = await owner(server, c);
   const workspace = store.pi;
-  const thing = await store.make(
-    {
-      kind: Gateway.name,
-      workspace,
-      name: "Demo",
-      input: { url },
-      by: { kind: "person", person: principal.person },
-    },
-    c,
-  );
+  const thing = await server.host.root(async (ctx) => {
+    const place = await ctx.get(Workspace, { workspace });
+    const kinds = await ctx.get(ThingKindsView, {});
+    assert(place.makes?.value.includes(Gateway.name));
+    assert.equal(kinds.kinds.value[Gateway.name]?.implements, ModelProvider.name);
+    await assert.rejects(place.makeThing!({
+      kind: Gateway.name, name: "Invalid", input: { url: "http://example.test" },
+    }, ctx), /Use an HTTPS LiteLLM URL/);
+    return (await place.makeThing!({
+      kind: Gateway.name, name: "Demo", input: { url: url + "/v1/" },
+    }, ctx)).thing;
+  }, c, { principal });
+  const definition = (model: string) => server.host.root(async (ctx) => {
+    const listed = await ctx.get(SessionModels, { workspace, agents: "new" });
+    const provider = thing as ProviderId;
+    await until(listed.complete, (complete) => complete, ctx);
+    return listed.definition!({ provider, model: model as ModelId }, ctx);
+  }, c);
+  const checkSecret = (expected: string) => server.host.root(async (ctx) => {
+    const records = await ctx.get(ThingRecords, {});
+    const page = await records.records.ofThing.page({ owner: ids.plugin("pi.secrets"), thing }, 2, ctx);
+    assert.equal(page.items.length, 1);
+    const token = page.items[0].token;
+    assert(token && token !== expected);
+    const secrets = await ctx.get(Secrets, {});
+    const matches = await withSecret(secrets, { thing, token }, (bytes) =>
+      new TextDecoder().decode(bytes) === expected, ctx);
+    assert(matches, "the secret bound under the opaque token is the active fixture key");
+    return token;
+  }, c);
   const check = async (first: boolean) =>
     server.host.root(
       async (ctx) => {
@@ -86,7 +129,7 @@ test("LiteLLM provider on a real isolated Pi Roam server", async (t) => {
           { readyTimeout: 3000 },
         );
         assert.equal(ref.endpoint.value, url);
-        if (first) await ref.connect!({ key: "example" }, ctx);
+        if (first) await ref.connect!({ key: firstKey }, ctx);
         else {
           const previous = await ref.models.watch(ctx);
           assert.equal(previous.value.rows[0]?.model, "demo");
@@ -103,11 +146,23 @@ test("LiteLLM provider on a real isolated Pi Roam server", async (t) => {
         const raw = ref.modelDetails.value[0].raw;
         assert.equal(raw.id, id);
         assert.equal(raw.vendor, "openai");
-        assert.deepEqual(raw.efforts, ["low", "medium"]);
+        assert.deepEqual(raw.efforts, ["none", "low", "medium", "max"]);
         assert.equal(raw.vision, true);
         assert.equal(raw.api, "openai-completions");
-        assert.equal(raw.maxTokens, 16384);
-        await assert.rejects(ref.connect!({ key: "incorrect" }, ctx));
+        assert.equal(raw.maxTokens, 38000);
+        await assert.rejects(ref.connect!({ key: rejectedKey }, ctx), (error) => {
+          assert.match(String(error), /access denied/);
+          assert(!String(error).includes(rejectedKey));
+          return true;
+        });
+        if (first) {
+          const token = await checkSecret(firstKey);
+          key = rotatedKey;
+          await ref.connect!({ key: rotatedKey }, ctx);
+          assert.notEqual(await checkSecret(rotatedKey), token);
+        } else {
+          await checkSecret(rotatedKey);
+        }
         assert.deepEqual(await ref.budget!({}, ctx), {
           kind: "ok",
           spend: 4,
@@ -124,19 +179,29 @@ test("LiteLLM provider on a real isolated Pi Roam server", async (t) => {
         try {
           assert.equal(models.value.rows[0]?.model, id);
           assert.equal(models.value.rows[0]?.contextWindow, 42424);
+          assert.deepEqual(models.value.rows[0]?.thinkingLevels, ["off", "low", "medium", "max"]);
+          const initial = await definition(id);
+          assert.deepEqual(initial, {
+            id, name: id, api: "openai-completions", provider: "litellm",
+            baseUrl: url + "/v1", input: ["text", "image"], reasoning: true,
+            contextWindow: 42424, maxTokens: 38000,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            thinkingLevelMap: { off: "none", minimal: null, high: null, xhigh: null, max: "max" },
+          });
           assert.equal(ref.info.value.status, "signedIn");
           assert(!ref.authorize);
           await assert.rejects(
             ref.customize!({ id, contextWindow: 10, maxTokens: 20 }, ctx),
           );
           await ref.customize!(
-            { id, alias: "Custom", contextWindow: 32000 },
+            { id, alias: "Custom", contextWindow: 32000, reasoning: false },
             ctx,
           );
           await ref.visibility!({ ids: [id], hidden: true }, ctx);
           await until(ref.models, (x) => x.rows.length === 0, ctx);
           assert.equal(ref.modelDetails.value[0].raw.contextWindow, 42424);
           assert.equal(ref.modelDetails.value[0].preference?.hidden, true);
+          await assert.rejects(definition(id));
           await ref.visibility!({ ids: [id], hidden: false }, ctx);
           await ref.refreshModels!({}, ctx);
           const shown = await until(
@@ -147,17 +212,46 @@ test("LiteLLM provider on a real isolated Pi Roam server", async (t) => {
           assert.equal(shown.rows[0]?.model, id);
           assert.equal(shown.rows[0]?.name, "Custom");
           assert.equal(shown.rows[0]?.contextWindow, 32000);
+          assert.deepEqual(shown.rows[0]?.thinkingLevels, ["off"]);
+          const { thinkingLevelMap: _restricted, ...plain } = initial as Record<string, unknown>;
+          assert.deepEqual(await definition(id), {
+            ...plain, name: "Custom", contextWindow: 32000, maxTokens: 32000,
+            reasoning: false,
+          });
           if (!first) {
             await ref.customize!({ id }, ctx);
             await until(ref.models, (x) => x.rows[0]?.name === id, ctx);
           }
-          id = "";
-          await assert.rejects(ref.refreshModels!({}, ctx));
-          assert.equal(
-            (await until(ref.models, (x) => x.rows.length === 1, ctx)).rows[0]
-              ?.model,
-            raw.id,
-          );
+          const retained = models.value.rows;
+          const refreshed = ref.modelsRefreshedAt.value;
+          for (const [failure, message] of [["outage", /HTTP 503/], ["empty", /No chat models/]] as const) {
+            failed = failure;
+            await assert.rejects(ref.refreshModels!({}, ctx), (error) => {
+              assert.match(String(error), message);
+              assert(!String(error).includes(rotatedKey));
+              return true;
+            });
+            assert.deepEqual(models.value.rows, retained);
+            assert.deepEqual(ref.modelsRefreshedAt.value, refreshed);
+          }
+          failed = undefined;
+          if (first) {
+            // Make the last catalog stale without advancing the SDK's real timers.
+            t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 16 * 60_000 });
+            try {
+              failed = "outage";
+              await ref.setInterval!({ interval: "15m" }, ctx);
+              await until(ref.syncFailed, (failed) => failed, withAbortSignal(AbortSignal.timeout(6000), ctx));
+              assert.deepEqual(models.value.rows, retained);
+              assert.deepEqual(ref.modelsRefreshedAt.value, refreshed);
+              await ref.setInterval!({ interval: "manual" }, ctx);
+              failed = undefined;
+              await ref.refreshModels!({}, ctx);
+              assert.equal(ref.syncFailed.value, false);
+            } finally {
+              t.mock.timers.reset();
+            }
+          }
         } finally {
           await models.stop();
         }
@@ -183,4 +277,11 @@ test("LiteLLM provider on a real isolated Pi Roam server", async (t) => {
   id = "another";
   await check(false);
   assert.deepEqual(server.errors, []);
+  for (const entry of await readdir(server.dataDir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const bytes = await readFile(join(entry.parentPath, entry.name));
+    for (const fixture of [firstKey, rotatedKey, rejectedKey]) {
+      assert(!bytes.includes(fixture), `plaintext fixture key leaked into ${entry.name}`);
+    }
+  }
 });

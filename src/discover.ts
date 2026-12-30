@@ -5,6 +5,8 @@
  * a `fetch`-compatible function so tests can drive it with canned responses.
  */
 
+import { THINKING_LEVELS } from "@earendil-works/pi-roam/v1/harness";
+
 /** Chat APIs this extension can route a LiteLLM model through. */
 export type LiteLLMApi =
   "anthropic-messages" | "openai-responses" | "openai-completions";
@@ -121,7 +123,7 @@ function positiveInt(
   value: number | null | undefined,
   fallback: number,
 ): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0
+  return typeof value === "number" && Number.isFinite(value) && value >= 1
     ? Math.floor(value)
     : fallback;
 }
@@ -147,7 +149,10 @@ export function toDiscoveredModel(entry: ModelInfoEntry): DiscoveredModel {
   );
   // Output limit must never exceed the context window; some upstreams report odd values.
   const maxTokens = Math.min(
-    positiveInt(info.max_output_tokens ?? info.max_tokens, DEFAULT_MAX_TOKENS),
+    positiveInt(
+      info.max_output_tokens,
+      positiveInt(info.max_tokens, DEFAULT_MAX_TOKENS),
+    ),
     contextWindow,
   );
   return {
@@ -195,29 +200,19 @@ export function fromModelInfo(entries: ModelInfoEntry[]): DiscoveredModel[] {
   return [...byName.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 
-/** pi thinking levels, in order. `off` is pi's name for LiteLLM's `none`. */
-const PI_LEVELS = [
-  "off",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-] as const;
-
 /**
  * Build pi's `thinkingLevelMap` from LiteLLM's effort list. Unlisted levels map to `null`, which
- * hides them (and makes pi clamp a saved level to the nearest supported one). Listed levels keep
- * the same name on the wire; `xhigh` and `max` need an explicit value for pi to offer them.
+ * hides them (and makes pi clamp a saved level to the nearest supported one). List `none` as `off`
+ * in Pi and send `none` on the wire. Pi also needs explicit values to offer `xhigh` and `max`.
  */
 export function thinkingLevelMap(
   efforts: string[],
 ): Record<string, string | null> {
   const listed = new Set(efforts.map((e) => (e === "none" ? "off" : e)));
   const map: Record<string, string | null> = {};
-  for (const level of PI_LEVELS) {
+  for (const level of THINKING_LEVELS) {
     if (!listed.has(level)) map[level] = null;
+    else if (level === "off") map[level] = "none";
     else if (level === "xhigh" || level === "max") map[level] = level;
   }
   return map;
@@ -240,7 +235,7 @@ export function withEfforts(
   for (const group of groups) {
     const list = group?.supported_reasoning_efforts;
     if (group?.model_group && Array.isArray(list) && list.length > 0) {
-      const allowed = PI_LEVELS.map((level) =>
+      const allowed = THINKING_LEVELS.map((level) =>
         level === "off" ? "none" : level,
       ).filter((level) => list.includes(level));
       if (allowed.length) byName.set(group.model_group, allowed);

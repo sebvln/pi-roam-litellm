@@ -4,15 +4,15 @@
   "type": "module",
   "version": "0.1.0",
   "peerDependencies": {
-    "@earendil-works/pi-roam": "1.10.0",
+    "@earendil-works/pi-roam": "1.12.0",
     "react": "^19"
   },
   "devDependencies": {
-    "typescript": "^5.9.3",
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-roam": "1.12.0",
     "@types/node": "^25",
     "@types/react": "^19",
-    "@earendil-works/pi-roam": "1.10.0",
-    "@earendil-works/pi-ai": "1.10.0"
+    "typescript": "^5.9.3"
   },
   "scripts": {
     "test": "node --import @earendil-works/pi-roam/v1/testing/register --test tests/*.test.ts",
@@ -20,5 +20,10 @@
   },
   "exports": {
     "./contract.ts": "./contract.ts"
-  }
+  },
+  "license": "MIT",
+  "description": "Discover and use chat models from a LiteLLM gateway.",
+  "keywords": [
+    "pi-roam-plugin"
+  ]
 }
